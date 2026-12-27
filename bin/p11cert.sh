@@ -177,7 +177,34 @@ cleanup() {
 
 trap cleanup EXIT HUP INT TERM
 
-openssl_module_path="${OPENSSL_MODULES:-/usr/lib/x86_64-linux-gnu/ossl-modules}"
+openssl_provider=""
+openssl_module_path=""
+
+if [ -n "${OPENSSL_MODULES:-}" ]; then
+  openssl_module_paths="$OPENSSL_MODULES"
+else
+  openssl_module_paths="
+    /usr/lib64/ossl-modules
+    /usr/lib/ossl-modules
+    /lib64/ossl-modules
+    /lib/ossl-modules
+    /usr/lib/x86_64-linux-gnu/ossl-modules
+    /usr/lib/aarch64-linux-gnu/ossl-modules
+  "
+fi
+
+for candidate_path in $openssl_module_paths; do
+  [ -d "$candidate_path" ] || continue
+  for candidate_provider in pkcs11 pkcs11prov; do
+    if openssl list -providers \
+      -provider-path "$candidate_path" \
+      -provider "$candidate_provider" >/dev/null 2>&1; then
+      openssl_provider="$candidate_provider"
+      openssl_module_path="$candidate_path"
+      break 2
+    fi
+  done
+done
 
 info "Checking whether certificate for selected key already exists (PIN prompt may appear)."
 if ! p11tool --export-pubkey --login --outfile "$selected_pubkey" "$URL" >/dev/null 2>&1; then
@@ -217,11 +244,11 @@ if [ -f "$AUTH_CERTS" ]; then
   done
 fi
 
-if openssl list -providers -provider-path "$openssl_module_path" -provider pkcs11prov >/dev/null 2>&1; then
+if [ -n "$openssl_provider" ]; then
   info "Generating self-signed certificate with OpenSSL PKCS#11 provider (PIN prompt may appear)."
   openssl req -new -x509 \
     -provider default \
-    -provider pkcs11prov \
+    -provider "$openssl_provider" \
     -provider-path "$openssl_module_path" \
     -key "$URL" \
     -out "$req_pem" \

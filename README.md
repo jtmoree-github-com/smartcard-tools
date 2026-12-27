@@ -33,8 +33,12 @@ Your certificate is now at `~/.eid/authorized_certificates` and smartcard login 
 
 ## Installation
 
-See [BUILD.md](./BUILD.md) for detailed build and installation instructions.
+See [BUILD.md](./BUILD.md) for the build overview.
 
+For Debian and Ubuntu packages, see [doc/deb.md](./doc/deb.md).
+
+For Fedora 45 with the `pam_p11` module and password fallback, see
+[doc/fedora-pam-p11.md](./doc/fedora-pam-p11.md).
 
 ```bash
 p11cert.sh [pkcs11-url]

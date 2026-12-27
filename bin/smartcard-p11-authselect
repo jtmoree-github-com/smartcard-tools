@@ -1,0 +1,210 @@
+#!/bin/sh
+set -eu
+
+PROFILE_NAME="smartcard-p11-fallback"
+PROFILE_ID="custom/$PROFILE_NAME"
+PROFILE_DIR="/etc/authselect/custom/$PROFILE_NAME"
+STATE_DIR="/var/lib/smartcard-tools"
+STATE_FILE="$STATE_DIR/authselect.previous"
+MARKER="$PROFILE_DIR/.smartcard-tools-p11"
+
+usage() {
+  cat <<'EOF'
+Usage: smartcard-p11-authselect COMMAND
+
+Manage a Fedora authselect profile for pam_p11 with password fallback.
+
+Commands:
+  enable   Create and select the pam_p11 authselect profile
+  disable  Restore the profile saved by enable
+  status   Show the selected profile and pam_p11 profile state
+EOF
+}
+
+require_root() {
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "This command must be run as root." >&2
+    exit 1
+  fi
+}
+
+require_command() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Missing required command: $1" >&2
+    exit 1
+  fi
+}
+
+find_pkcs11_module() {
+  for module in \
+    /usr/lib64/p11-kit-proxy.so \
+    /usr/lib/p11-kit-proxy.so \
+    /lib64/p11-kit-proxy.so \
+    /lib/p11-kit-proxy.so \
+    /usr/lib64/pkcs11/opensc-pkcs11.so \
+    /usr/lib/pkcs11/opensc-pkcs11.so \
+    /lib64/pkcs11/opensc-pkcs11.so \
+    /lib/pkcs11/opensc-pkcs11.so
+  do
+    if [ -e "$module" ]; then
+      printf '%s\n' "$module"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+insert_p11_auth() {
+  template=$1
+  module=$2
+  temporary=$(mktemp "${template}.tmp.XXXXXX")
+
+  if grep -q 'pam_p11.so' "$template"; then
+    rm -f "$temporary"
+    return 0
+  fi
+
+  if ! awk -v module="$module" '
+    !inserted && $1 == "auth" && index($0, "pam_unix.so") {
+      print "auth        [success=done authinfo_unavail=ignore ignore=ignore user_unknown=ignore default=ignore] pam_p11.so " module
+      inserted = 1
+    }
+    { print }
+    END { if (!inserted) exit 42 }
+  ' "$template" > "$temporary"; then
+    rm -f "$temporary"
+    echo "Could not add pam_p11 to $template: no pam_unix auth rule found." >&2
+    exit 1
+  fi
+
+  chmod --reference="$template" "$temporary"
+  chown --reference="$template" "$temporary"
+  mv "$temporary" "$template"
+}
+
+enable_profile() {
+  require_root
+  require_command authselect
+
+  if [ ! -e /usr/lib64/security/pam_p11.so ] &&
+     [ ! -e /lib64/security/pam_p11.so ] &&
+     [ ! -e /usr/lib/security/pam_p11.so ] &&
+     [ ! -e /lib/security/pam_p11.so ]; then
+    echo "pam_p11.so is not installed. Install the Fedora pam_p11 package first." >&2
+    exit 1
+  fi
+
+  pkcs11_module=$(find_pkcs11_module) || {
+    echo "No p11-kit proxy or OpenSC PKCS#11 module was found." >&2
+    exit 1
+  }
+
+  current=$(authselect current --raw)
+  set -- $current
+  current_base=$1
+  shift
+  current_features=$*
+
+  if [ "$current_base" = "$PROFILE_ID" ]; then
+    echo "$PROFILE_ID is already selected."
+    return 0
+  fi
+
+  if [ "$current_base" != "local" ]; then
+    echo "Refusing to derive from authselect profile '$current_base'." >&2
+    echo "Select the Fedora 'local' profile before enabling pam_p11." >&2
+    exit 1
+  fi
+
+  if [ ! -d "$PROFILE_DIR" ]; then
+    authselect create-profile "$PROFILE_NAME" --base-on local
+    touch "$MARKER"
+    chmod 0600 "$MARKER"
+  elif [ ! -f "$MARKER" ]; then
+    echo "Refusing to modify existing unowned profile: $PROFILE_DIR" >&2
+    exit 1
+  fi
+
+  install -d -m 0700 "$STATE_DIR"
+  state_tmp=$(mktemp "$STATE_DIR/.authselect.previous.XXXXXX")
+  printf '%s\n' "$current" > "$state_tmp"
+  chmod 0600 "$state_tmp"
+  mv "$state_tmp" "$STATE_FILE"
+
+  insert_p11_auth "$PROFILE_DIR/system-auth" "$pkcs11_module"
+  insert_p11_auth "$PROFILE_DIR/password-auth" "$pkcs11_module"
+
+  cat > "$PROFILE_DIR/smartcard-auth" <<EOF
+auth        [success=done authinfo_unavail=ignore ignore=ignore user_unknown=ignore default=ignore] pam_p11.so $pkcs11_module
+auth        required                                     pam_deny.so
+
+account     required                                     pam_unix.so
+
+password    required                                     pam_deny.so
+
+session     optional                                     pam_keyinit.so revoke
+session     required                                     pam_limits.so
+session     required                                     pam_unix.so
+EOF
+
+  # Features belong to the base local profile and are preserved exactly.
+  set -- $current_features
+  authselect select "$PROFILE_ID" "$@" --force
+  authselect check
+
+  echo "Enabled $PROFILE_ID with $pkcs11_module."
+  echo "The previous profile is saved in $STATE_FILE."
+}
+
+disable_profile() {
+  require_root
+  require_command authselect
+
+  if [ ! -f "$STATE_FILE" ]; then
+    echo "No saved authselect profile was found; run 'authselect select local' explicitly." >&2
+    exit 1
+  fi
+
+  previous=$(cat "$STATE_FILE")
+  set -- $previous
+  if [ "$#" -eq 0 ]; then
+    echo "The saved authselect state is empty." >&2
+    exit 1
+  fi
+
+  authselect select "$@" --force
+  authselect check
+  echo "Restored authselect profile: $previous"
+}
+
+status() {
+  require_root
+  require_command authselect
+  authselect current
+  if [ -f "$STATE_FILE" ]; then
+    printf 'Previous authselect profile: %s\n' "$(cat "$STATE_FILE")"
+  else
+    echo "Previous authselect profile: not saved"
+  fi
+}
+
+case "${1:-}" in
+  enable)
+    enable_profile
+    ;;
+  disable)
+    disable_profile
+    ;;
+  status)
+    status
+    ;;
+  -h|--help|help|"")
+    usage
+    ;;
+  *)
+    echo "Unknown command: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
